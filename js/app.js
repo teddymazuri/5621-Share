@@ -1,5 +1,5 @@
 // 5621 Share - P2P File Transfer Application
-// WebRTC based direct device communication
+// Fixed WebRTC handshake with full ICE candidate exchange
 
 let pc = null;
 let dataChannel = null;
@@ -8,6 +8,7 @@ let receivedSize = 0;
 let incomingFileInfo = null;
 let activeTransfers = 0;
 let currentScanner = null;
+let pendingIceCandidates = []; // Store ICE candidates until remote description is set
 
 const CHUNK_SIZE = 16384;
 const config = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
@@ -33,8 +34,8 @@ const offerResponse = document.getElementById('offer-response');
 const readerDiv = document.getElementById('reader');
 const answerText = document.getElementById('answer-text');
 const transfersContainer = document.getElementById('transfers');
-const emptyState = document.getElementById('empty-state');
 const transferCountSpan = document.getElementById('transfer-count');
+let emptyState = document.getElementById('empty-state');
 
 // Helper Functions
 function showToast(msg, isError = false) {
@@ -105,17 +106,13 @@ function createTransferUI(name, type, size) {
 }
 
 function updateTransferUI(name, progress) {
-    // Find the most recent transfer with this name
     const elements = document.querySelectorAll('[id^="item-"]');
     for (let el of elements) {
         const titleEl = el.querySelector('h5');
         if (titleEl && titleEl.getAttribute('title') === name) {
-            const barId = el.querySelector('.progress-fill')?.id;
-            if (barId) {
-                const bar = document.getElementById(barId);
-                if (bar) bar.style.width = progress + '%';
-                break;
-            }
+            const bar = el.querySelector('.progress-fill');
+            if (bar) bar.style.width = progress + '%';
+            break;
         }
     }
 }
@@ -133,7 +130,6 @@ function finalizeReceivedFile() {
     
     showToast(`✅ Received: ${incomingFileInfo.name}`);
     
-    // Update the UI to show complete
     const elements = document.querySelectorAll('.status-badge');
     for (let badge of elements) {
         if (badge.closest('.bg-white/5') && badge.innerText.toLowerCase() === 'receiving') {
@@ -155,7 +151,7 @@ function setupDataChannel(channel) {
     dataChannel.binaryType = 'arraybuffer';
     
     dataChannel.onopen = () => {
-        showToast("🔗 Device Link Established");
+        showToast("🔗 Device Link Established!");
         setupZone.classList.add('hidden');
         linkedZone.classList.remove('hidden');
     };
@@ -241,7 +237,6 @@ function sendFile(file) {
                     } else {
                         showToast(`✅ Sent: ${file.name}`);
                         updateActiveCount(-1);
-                        // Update status
                         const elements = document.querySelectorAll('.status-badge');
                         for (let badge of elements) {
                             if (badge.closest('.bg-white/5') && badge.innerText.toLowerCase() === 'sending') {
@@ -271,49 +266,53 @@ function sendFile(file) {
     return true;
 }
 
-// Host Mode - FIXED QR CODE GENERATION
+// HOST MODE - Creates offer and QR code
 async function initHost() {
-    showToast("Generating QR code...");
+    showToast("Setting up host...");
     
     if (pc) {
         if (dataChannel) dataChannel.close();
         pc.close();
     }
     
+    pendingIceCandidates = [];
     pc = new RTCPeerConnection(config);
+    
+    // Create data channel
     dataChannel = pc.createDataChannel("5621-pipe");
     setupDataChannel(dataChannel);
     
-    // Clear previous QR
-    const qrContainer = document.getElementById("qrcode");
-    qrContainer.innerHTML = "";
-    
-    pc.onicecandidate = async (e) => {
-        if (!e.candidate) {
-            // ICE gathering complete - generate QR from local description
-            const offer = pc.localDescription;
-            if (offer) {
-                // Simple base64 encoding without Unicode issues
-                const offerJSON = JSON.stringify(offer);
-                const offerBase64 = btoa(offerJSON);
-                
-                // Generate QR code
-                new QRCode(qrContainer, {
-                    text: offerBase64,
-                    width: 220,
-                    height: 220,
-                    colorDark: "#000000",
-                    colorLight: "#ffffff",
-                    correctLevel: QRCode.CorrectLevel.H
-                });
-                
-                answerInputZone.classList.remove('hidden');
-                showToast("QR code generated! Scan with other device");
-                
-                // Also show the raw code for debugging/failsafe
-                console.log("QR Data Length:", offerBase64.length);
-                console.log("QR Data preview:", offerBase64.substring(0, 50) + "...");
-            }
+    // Collect ICE candidates
+    pc.onicecandidate = (event) => {
+        if (event.candidate) {
+            pendingIceCandidates.push(event.candidate);
+        } else {
+            // ICE gathering complete - create full offer with all candidates
+            const fullOffer = {
+                type: pc.localDescription.type,
+                sdp: pc.localDescription.sdp,
+                candidates: pendingIceCandidates.map(c => c.candidate)
+            };
+            
+            const offerJSON = JSON.stringify(fullOffer);
+            const offerBase64 = btoa(offerJSON);
+            
+            // Generate QR code
+            const qrContainer = document.getElementById("qrcode");
+            qrContainer.innerHTML = "";
+            
+            new QRCode(qrContainer, {
+                text: offerBase64,
+                width: 220,
+                height: 220,
+                colorDark: "#000000",
+                colorLight: "#ffffff",
+                correctLevel: QRCode.CorrectLevel.H
+            });
+            
+            answerInputZone.classList.remove('hidden');
+            showToast("QR code ready! Scan with other device");
+            console.log("QR Code generated, length:", offerBase64.length);
         }
     };
     
@@ -322,7 +321,7 @@ async function initHost() {
     toggleViews('host-view');
 }
 
-// Client Mode - FIXED QR SCANNING
+// CLIENT MODE - Scans QR and creates answer
 async function initClient() {
     showToast("Starting camera...");
     
@@ -339,14 +338,35 @@ async function initClient() {
     }
     
     pc = new RTCPeerConnection(config);
+    pendingIceCandidates = [];
+    
     pc.ondatachannel = (e) => setupDataChannel(e.channel);
+    
+    pc.onicecandidate = (event) => {
+        if (event.candidate) {
+            pendingIceCandidates.push(event.candidate);
+        } else if (pc.remoteDescription) {
+            // ICE complete - create full answer with all candidates
+            const fullAnswer = {
+                type: pc.localDescription.type,
+                sdp: pc.localDescription.sdp,
+                candidates: pendingIceCandidates.map(c => c.candidate)
+            };
+            
+            const answerJSON = JSON.stringify(fullAnswer);
+            const answerBase64 = btoa(answerJSON);
+            answerText.value = answerBase64;
+            readerDiv.classList.add('hidden');
+            offerResponse.classList.remove('hidden');
+            showToast("Handshake ready! Copy code to host.");
+        }
+    };
     
     toggleViews('client-view');
     readerDiv.classList.remove('hidden');
     offerResponse.classList.add('hidden');
     answerText.value = "";
     
-    // Clear previous scanner instance
     const readerElement = document.getElementById("reader");
     readerElement.innerHTML = "";
     
@@ -362,40 +382,43 @@ async function initClient() {
                 aspectRatio: 1.0
             },
             async (decodedText) => {
-                // Successfully scanned QR
-                showToast("QR detected! Establishing connection...");
+                showToast("QR detected! Processing...");
                 
-                // Stop scanner
                 if (currentScanner) {
                     await scanner.stop();
                     currentScanner = null;
                 }
                 
                 try {
-                    // Decode the base64 string
                     const offerJSON = atob(decodedText);
-                    const offer = JSON.parse(offerJSON);
+                    const fullOffer = JSON.parse(offerJSON);
+                    
+                    // Create a proper RTCSessionDescription
+                    const offer = new RTCSessionDescription({
+                        type: 'offer',
+                        sdp: fullOffer.sdp
+                    });
                     
                     await pc.setRemoteDescription(offer);
+                    
+                    // Add ICE candidates
+                    if (fullOffer.candidates && fullOffer.candidates.length) {
+                        for (const candidateStr of fullOffer.candidates) {
+                            try {
+                                const candidate = new RTCIceCandidate({ candidate: candidateStr, sdpMLineIndex: 0 });
+                                await pc.addIceCandidate(candidate);
+                            } catch(e) {
+                                console.warn("Failed to add candidate:", e);
+                            }
+                        }
+                    }
                     
                     const answer = await pc.createAnswer();
                     await pc.setLocalDescription(answer);
                     
-                    pc.onicecandidate = (e) => {
-                        if (!e.candidate) {
-                            // ICE complete - generate answer code
-                            const answerObj = pc.localDescription;
-                            const answerJSON = JSON.stringify(answerObj);
-                            const answerBase64 = btoa(answerJSON);
-                            answerText.value = answerBase64;
-                            readerDiv.classList.add('hidden');
-                            offerResponse.classList.remove('hidden');
-                            showToast("Handshake ready! Copy code to host.");
-                        }
-                    };
                 } catch (err) {
                     console.error("QR parse error:", err);
-                    showToast("Invalid QR code - please try again", true);
+                    showToast("Invalid QR code", true);
                     setTimeout(() => {
                         if (confirm("QR scan failed. Try again?")) {
                             location.reload();
@@ -404,17 +427,16 @@ async function initClient() {
                 }
             },
             (errorMessage) => {
-                // Silent fail for scanning errors (normal when no QR in frame)
-                // console.debug("Scan error:", errorMessage);
+                // Silent fail - normal when scanning
             }
         );
     } catch (err) {
         console.error("Camera start error:", err);
-        showToast("Could not access camera. Check permissions.", true);
+        showToast("Cannot access camera. Check permissions.", true);
     }
 }
 
-// Connect Host (paste answer from client)
+// CONNECT HOST - Pastes answer from client
 async function connectHost() {
     const answerStr = remoteAnswer.value.trim();
     if (!answerStr) {
@@ -424,12 +446,31 @@ async function connectHost() {
     
     try {
         const answerJSON = atob(answerStr);
-        const answer = JSON.parse(answerJSON);
+        const fullAnswer = JSON.parse(answerJSON);
+        
+        const answer = new RTCSessionDescription({
+            type: 'answer',
+            sdp: fullAnswer.sdp
+        });
+        
         await pc.setRemoteDescription(answer);
-        showToast("Connecting to peer...");
+        
+        // Add ICE candidates from client
+        if (fullAnswer.candidates && fullAnswer.candidates.length) {
+            for (const candidateStr of fullAnswer.candidates) {
+                try {
+                    const candidate = new RTCIceCandidate({ candidate: candidateStr, sdpMLineIndex: 0 });
+                    await pc.addIceCandidate(candidate);
+                } catch(e) {
+                    console.warn("Failed to add candidate:", e);
+                }
+            }
+        }
+        
+        showToast("Connection established!");
     } catch (e) {
         console.error(e);
-        showToast("Invalid handshake code format", true);
+        showToast("Invalid handshake code", true);
     }
 }
 
@@ -439,7 +480,6 @@ function copyHandshake() {
         answerText.select();
         document.execCommand("copy");
         showToast("Copied to clipboard!");
-        // Also select all for easier copying
         answerText.setSelectionRange(0, answerText.value.length);
     } else {
         showToast("No handshake code available", true);
@@ -544,7 +584,7 @@ fileInput.addEventListener('change', (e) => {
 // Initialize drag & drop
 setupDragDrop();
 
-// Cleanup on page unload
+// Cleanup
 window.addEventListener('beforeunload', () => {
     if (dataChannel) dataChannel.close();
     if (pc) pc.close();
